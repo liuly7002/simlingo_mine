@@ -39,6 +39,14 @@ class DrivingModelConfig:
 
     _target_: str = "simlingo_training.models.driving.DrivingModel"
 
+    # MineVLA only. Legacy experiments retain their original defaults and targets.
+    scene_encoder_checkpoint: Optional[str] = None
+    scene_encoder_enabled: bool = False
+    mine_bev_enabled: bool = False
+    mine_bev_grid: int = 5
+    mine_language_loss_weight: float = 1.0
+    mine_gradient_checkpointing: bool = True
+
 
 @dataclass
 class DatasetBaseConfig:
@@ -73,6 +81,14 @@ class DatasetBaseConfig:
     route_as: str = 'target_point_command' # target_point_command, target_point, command
     use_lmdrive_commands: bool = True
 
+    # MineVLA: directly use <data_path>/train and <data_path>/val.
+    scene_encoder_checkpoint: Optional[str] = None
+    mine_bev_enabled: bool = False
+    mine_use_review_labels: bool = False
+    mine_require_all_language_labels: bool = False
+    mine_max_language_tokens: int = 384
+    mine_sample_limit: int = 0  # 0 = full dataset; positive = deterministic smoke-test subset
+
 @dataclass
 class DrivingDatasetConfig:
     # base: DatasetBaseConfig = field(default_factory=DatasetBaseConfig)
@@ -87,7 +103,7 @@ class DreamerDatasetConfig:
 class QADatasetConfig:
     # base: DatasetBaseConfig = field(default_factory=DatasetBaseConfig)
     _target_: str = "simlingo_training.dataloader.dataset_eval_qa_comm.Data_Eval"
-    
+
 @dataclass
 class InstEvalDatasetConfig:
     # base: DatasetBaseConfig = field(default_factory=DatasetBaseConfig)
@@ -146,6 +162,11 @@ class TrainConfig:
     val_every_n_epochs: int = 1
 
     checkpoint: Optional[str] = None
+
+    # MineVLA smoke tests can limit batches without changing dataset semantics.
+    mine_limit_train_batches: float = 1.0
+    mine_limit_val_batches: float = 1.0
+    mine_accumulate_grad_batches: int = 1
 
 
 def register_configs():
