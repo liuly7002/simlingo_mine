@@ -32,6 +32,7 @@ SAVE_SENSOR_HZ = 4
 GENERATE_LANGUAGE = True
 SAVE_LANGUAGE = True
 SAVE_RGB = True
+SAVE_TOPDOWN_RGB = True  # extra recording-only RGB camera, not a model input
 SAVE_BEV_NPZ = True
 SAVE_BEV_PNG = True
 SAVE_PREDICTIONS = True
@@ -44,9 +45,22 @@ SAVE_RAW_LIDAR = False
 SAVE_VISUALIZATION = False
 BOX_RADIUS_M = 100.
 PRINT_EVERY = 100
-# The collector and original agent share the same camera pose. LiDAR settings
-# are from team_code/config.py and Bench2Drive's agent_wrapper.py.
-LIDAR_POS = [0.,0.,7.]
+# Mining collection extrinsics from team_code/config.py at commit 556714b.
+# Override only MineVLA's config; leave the original SimLingo agent unchanged.
+CAMERA_POS = [6.,0.,6.9]
+CAMERA_ROT = [0.,0.,0.]  # roll, pitch, yaw (deg)
+CAMERA_WIDTH = 1024
+CAMERA_HEIGHT = 512
+CAMERA_FOV = 110
+# Rigid ego-relative RGB camera for qualitative results only. At z=40 m
+# and 90 deg FOV the footprint on ego z=0 is approximately 80 x 80 m.
+TOPDOWN_POS = [10., 0., 40.]
+TOPDOWN_ROT = [0., -90., 0.]  # roll, pitch, yaw: straight down; ego forward is image up
+TOPDOWN_WIDTH = 1024
+TOPDOWN_HEIGHT = 1024
+TOPDOWN_FOV = 90
+TOPDOWN_SENSOR_ID = "rgb_topdown"
+LIDAR_POS = [6.,0.,6.9]
 LIDAR_ROT = [0.,0.,-90.]  # roll, pitch, yaw (deg)
 LIDAR_ROTATION_HZ = 10
 LIDAR_POINTS_PER_SECOND = 600000
@@ -57,6 +71,7 @@ for p in (str(ROOT),str(ROOT/'team_code')):
     if p not in sys.path: sys.path.insert(0,p)
 
 import carla
+import cv2
 import numpy as np
 import torch
 from filterpy.kalman import MerweScaledSigmaPoints
@@ -68,6 +83,8 @@ from team_code.agent_simlingo import (LingoAgent, bicycle_model_forward,
     measurement_function_hx, state_mean, measurement_mean, residual_state_x,
     residual_measurement_h)
 from team_code.config_simlingo import GlobalConfig
+from team_code.minevla_environment import (EGO_BLUEPRINT, BACKGROUND_BLUEPRINTS,
+    COLLECTION_REVISION, MIN_SPEED_CHECKPOINTS, BLOCKED_TIMEOUT_S)
 from team_code.nav_planner import LateralPIDController
 import team_code.transfuser_utils as t_u
 from team_code.minevla_inference import (InferenceRuntime, RunRecorder, rasterize,
@@ -148,6 +165,11 @@ class MineVLAAgent(LingoAgent):
         self.track=autonomous_agent.Track.SENSORS  # local evaluator API, see module docstring
         self.step=-1; self.initialized=False
         self.config=GlobalConfig()
+        self.config.camera_pos_0=list(CAMERA_POS)
+        self.config.camera_rot_0=list(CAMERA_ROT)
+        self.config.camera_width_0=CAMERA_WIDTH
+        self.config.camera_height_0=CAMERA_HEIGHT
+        self.config.camera_fov_0=CAMERA_FOV
         self.carla_frame_rate=1./SIM_FPS
         self.config.carla_frame_rate=self.carla_frame_rate
         self.config.carla_fps=SIM_FPS
@@ -165,8 +187,14 @@ class MineVLAAgent(LingoAgent):
         # Existing local wrapper uses SAVE_PATH at import time to permit mining
         # sensor mounts over 3 m. Fail early rather than silently moving LiDAR.
         from leaderboard.autoagents.agent_wrapper import MAX_ALLOWED_RADIUS_SENSOR
-        if np.linalg.norm(LIDAR_POS)>MAX_ALLOWED_RADIUS_SENSOR:
-            raise RuntimeError('The local evaluator must be started with SAVE_PATH set before import to allow the 7 m mining LiDAR mount; no sensor validation code is patched.')
+        mounts = [CAMERA_POS, LIDAR_POS] + ([TOPDOWN_POS] if SAVE_TOPDOWN_RGB else [])
+        if max(np.linalg.norm(p) for p in mounts)>MAX_ALLOWED_RADIUS_SENSOR:
+            raise RuntimeError('The local evaluator must be started with SAVE_PATH set before import to allow the mining sensor mounts (including top-down RGB); no sensor validation code is patched.')
+        # Setup occurs after the route's hero is spawned. Reject the old urban
+        # environment before loading the expensive model checkpoint.
+        hero,_,_=self._ego()
+        print('[MineVLA] ego={} RGB pose={} LiDAR pose={}'.format(
+            hero.type_id,CAMERA_POS,LIDAR_POS),flush=True)
         self.control=carla.VehicleControl(steer=0.,throttle=0.,brake=1.)
         self.speed_controller=t_u.PIDController(k_p=self.config.speed_kp,k_i=self.config.speed_ki,
                                                k_d=self.config.speed_kd,n=self.config.speed_n)
@@ -198,7 +226,7 @@ class MineVLAAgent(LingoAgent):
         if run_root.exists():
             run_root=save_root/(route_name+'_'+time.strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:8])
         self.save_path=run_root
-        options={k:bool(globals()[k]) for k in ('SAVE_RGB','SAVE_BEV_NPZ','SAVE_BEV_PNG',
+        options={k:bool(globals()[k]) for k in ('SAVE_RGB','SAVE_TOPDOWN_RGB','SAVE_BEV_NPZ','SAVE_BEV_PNG',
             'SAVE_PREDICTIONS','SAVE_LANGUAGE','SAVE_MEASUREMENTS','SAVE_BOUNDING_BOXES',
             'SAVE_RAW_LIDAR','SAVE_INFERENCE_TIME','SAVE_ACTUAL_TRAJECTORY','SAVE_VISUALIZATION')}
         meta=dict(checkpoint=str(self.runtime.checkpoint_path),training_config=str(self.runtime.config_path),
@@ -210,10 +238,20 @@ class MineVLAAgent(LingoAgent):
             scene_encoder_enabled=self.model.scene_enabled,mine_bev_enabled=self.model.bev_enabled,
             visual_tokens=512,scene_state_source='CARLA ego transform + speedometer + navigation; local simulated localization',
             actor_annotations_model_input=False,bev_config=BEV_CONFIG,
+            ego_blueprint=hero.type_id,background_blueprints=list(BACKGROUND_BLUEPRINTS),
+            mining_collection_revision=COLLECTION_REVISION,
+            traffic_manager_seed=os.environ.get('MINEVLA_TRAFFIC_SEED'),
+            minimum_speed_checkpoints=MIN_SPEED_CHECKPOINTS,blocked_timeout_s=BLOCKED_TIMEOUT_S,
             lidar_pose_xyz_m=LIDAR_POS,lidar_rotation_deg=LIDAR_ROT,
             lidar_rotation_hz=LIDAR_ROTATION_HZ,lidar_points_per_second=LIDAR_POINTS_PER_SECOND,
             camera_pose_xyz_m=self.config.camera_pos_0,camera_rotation_deg=self.config.camera_rot_0,
             camera_size_wh=[self.config.camera_width_0,self.config.camera_height_0],camera_fov_deg=self.config.camera_fov_0,
+            topdown_camera_enabled=SAVE_TOPDOWN_RGB,
+            topdown_camera_sensor_id=TOPDOWN_SENSOR_ID,
+            topdown_camera_pose_xyz_m=TOPDOWN_POS,topdown_camera_rotation_deg=TOPDOWN_ROT,
+            topdown_camera_size_wh=[TOPDOWN_WIDTH,TOPDOWN_HEIGHT],topdown_camera_fov_deg=TOPDOWN_FOV,
+            topdown_camera_attachment="rigid, ego relative",topdown_camera_model_input=False,
+            topdown_camera_save_hz_simulation=SAVE_SENSOR_HZ,
             initial_brake_frames=int(self.config.inital_frames_delay),
             prediction_coordinate_system='CARLA ego x forward y right, metres',
             speed_waypoint_times_s=[.25*i for i in range(1,11)],path_reference_distances_m=list(range(20)),
@@ -223,14 +261,19 @@ class MineVLAAgent(LingoAgent):
         print('[MineVLA] outputs: {}'.format(run_root),flush=True)
 
     def sensors(self):
-        # Original camera, IMU, GNSS and speedometer. New LiDAR uses the collector's
-        # exact 7 m mount. AgentWrapper sets remaining raycast attributes (85 m,
+        # Camera and LiDAR use the mining collection mounts. Original IMU,
+        # GNSS and speedometer remain unchanged. AgentWrapper sets raycast attributes (85 m,
         # 64 channels, 10 Hz, 600k points/s) in the repository's local evaluator.
         sensors=super().sensors()
         sensors.append(dict(type='sensor.lidar.ray_cast',id='lidar',
             x=LIDAR_POS[0],y=LIDAR_POS[1],z=LIDAR_POS[2],roll=LIDAR_ROT[0],
             pitch=LIDAR_ROT[1],yaw=LIDAR_ROT[2],rotation_frequency=LIDAR_ROTATION_HZ,
             points_per_second=LIDAR_POINTS_PER_SECOND))
+        if SAVE_TOPDOWN_RGB:
+            sensors.append(dict(type='sensor.camera.rgb',id=TOPDOWN_SENSOR_ID,
+                x=TOPDOWN_POS[0],y=TOPDOWN_POS[1],z=TOPDOWN_POS[2],
+                roll=TOPDOWN_ROT[0],pitch=TOPDOWN_ROT[1],yaw=TOPDOWN_ROT[2],
+                width=TOPDOWN_WIDTH,height=TOPDOWN_HEIGHT,fov=TOPDOWN_FOV))
         return sensors
 
     def _ego(self):
@@ -239,6 +282,9 @@ class MineVLAAgent(LingoAgent):
             hero=CarlaDataProvider.get_hero_actor()
         if hero is None or not hero.is_alive:
             raise RuntimeError('No CARLA hero vehicle for ego localization')
+        if hero.type_id!=EGO_BLUEPRINT:
+            raise RuntimeError('MineVLA requires mining ego {}, got {}. Use the mining evaluator.'.format(
+                EGO_BLUEPRINT,hero.type_id))
         self.hero_actor=hero
         tr=hero.get_transform()
         matrix=np.asarray(tr.get_matrix(),dtype=np.float64)
@@ -375,7 +421,24 @@ class MineVLAAgent(LingoAgent):
                 print('[MineVLA] offline box logging error: {}'.format(e),flush=True)
                 boxes['error']=str(e)
         # Only here do actor annotations enter the data path, AFTER the model and PID.
-        self.recorder.save(common,measurement,control_record,prediction,language,timings,jpeg,bev,boxes,cloud,save_sensor)
+        # The extra camera is read only after inference and control, on the
+        # same saved sensor frames. Never use it in prepare_batch or PID.
+        topdown_jpeg=None
+        if save_sensor and SAVE_TOPDOWN_RGB:
+            topdown_frame, topdown_image = input_data[TOPDOWN_SENSOR_ID]
+            if int(topdown_frame)!=frame:
+                raise RuntimeError('Front/top-down RGB frame mismatch: {} / {}'.format(frame,topdown_frame))
+            if (topdown_image.ndim!=3 or topdown_image.shape[:2]!=(TOPDOWN_HEIGHT,TOPDOWN_WIDTH)
+                    or topdown_image.shape[2]<3 or topdown_image.dtype!=np.uint8):
+                raise ValueError('Unexpected top-down RGB sensor image shape/dtype: {} {}'.format(
+                    topdown_image.shape,topdown_image.dtype))
+            ok, encoded=cv2.imencode('.jpg',np.ascontiguousarray(topdown_image[:,:,:3]),
+                                     [cv2.IMWRITE_JPEG_QUALITY,95])
+            if not ok:
+                raise RuntimeError('Top-down RGB JPEG encoding failed')
+            topdown_jpeg=encoded.tobytes()
+        self.recorder.save(common,measurement,control_record,prediction,language,timings,jpeg,bev,boxes,cloud,save_sensor,
+                           topdown_jpeg=topdown_jpeg)
         if self.step%PRINT_EVERY==0:
             print('[MineVLA] step={} frame={} speed={:.2f} desired={} language={} saved={}'.format(
                 self.step,frame,measurement['speed'],desired_speed,language is not None,save_sensor),flush=True)

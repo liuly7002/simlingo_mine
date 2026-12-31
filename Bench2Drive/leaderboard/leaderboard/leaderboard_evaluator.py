@@ -32,6 +32,15 @@ from srunner.scenariomanager.watchdog import Watchdog
 
 from leaderboard.scenarios.scenario_manager import ScenarioManager
 from leaderboard.scenarios.route_scenario import RouteScenario
+
+# Opt-in local mining environment; legacy Bench2Drive runs remain unchanged.
+MINEVLA_MINING_ENVIRONMENT_SUPPORTED = True
+if os.environ.get('MINEVLA_MINING_ENVIRONMENT', '0') == '1':
+    from team_code.minevla_environment import (MiningRouteScenario,
+                                               set_mining_random_seed,
+                                               validate_collection_imports)
+    validate_collection_imports()
+    RouteScenario = MiningRouteScenario
 from leaderboard.envs.sensor_interface import SensorConfigurationInvalid
 from leaderboard.autoagents.agent_wrapper import AgentError, validate_sensor_configuration, TickRuntimeError
 from leaderboard.utils.statistics_manager import StatisticsManager, FAILURE_MESSAGES
@@ -290,6 +299,9 @@ class LeaderboardEvaluator(object):
         CarlaDataProvider.set_client(self.client)
         CarlaDataProvider.set_traffic_manager_port(args.traffic_manager_port)
         CarlaDataProvider.set_world(self.world)
+
+        if os.environ.get('MINEVLA_MINING_ENVIRONMENT', '0') == '1':
+            set_mining_random_seed(args.traffic_manager_seed)
 
         # This must be here so that all route repetitions use the same 'unmodified' seed
         self.traffic_manager.set_random_device_seed(args.traffic_manager_seed)

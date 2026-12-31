@@ -32,7 +32,7 @@ ROUTE_XML = ROUTE_DIR / '0325_3_jianbian.xml'  # 单路线测试；全量评估�
 MAX_ROUTES = 1   # 首次测试一条路线；None = 全部路线（按 XML 中 route id 计数）
 SEEDS = (1,)     # Traffic Manager seed；重复实验可设 (1, 2, 3)
 OUTPUT_ROOT = Path('/media/kemove/8T/ll/2/outputs/minevla_closed_loop')
-RUN_NAME = 'minevla_epoch08'  # 不同模型或实验建议使用不同名称
+RUN_NAME = 'minevla_epoch08_mining_env'  # 与之前错误的轿车环境结果隔离
 # (CUDA 物理 GPU 索引, CARLA graphicsadapter 索引)。默认单卡串行验证。
 GPU_SLOTS = ((0, 0),)
 # 确认 CUDA 和 Vulkan 编号对应、单卡显存足够后，可设 ((0,0),(1,1),(2,2),(3,3))。
@@ -44,6 +44,14 @@ RPC_PORT_START = 20000
 TM_PORT_START = 30000
 PORT_SLOT_STRIDE = 100
 POLL_SECONDS = 2
+# 复用已提交的矿区采集源文件，不直接切换整个 Leaderboard/ScenarioRunner。
+COLLECTION_REVISION = '556714b03d01bd63d19d61b41e93684d95cf5330'
+COLLECTION_SOURCES = {
+    'leaderboard_autopilot/leaderboard/scenarios/route_scenario.py':
+        'c17af92000c61cb517d70cec161e974795b615e4',
+    'scenario_runner_autopilot/srunner/scenarios/background_activity.py':
+        'b03b8b15b9b2edd6bf77a089800e0b7af2b1a22d',
+}
 # ===============================================================
 
 STOP = Event()
@@ -127,14 +135,28 @@ def preflight():
     cfg = CHECKPOINT.parent.parent / '.hydra/config.yaml'
     for path in (CARLA_ROOT / 'CarlaUE4.sh', evaluator, AGENT,
                  REPO_ROOT / 'team_code/minevla_inference.py',
+                 REPO_ROOT / 'team_code/minevla_environment.py',
                  REPO_ROOT / 'team_code/agent_simlingo.py',
                  REPO_ROOT / 'team_code/__init__.py', CHECKPOINT, cfg,
                  REPO_ROOT / 'leaderboard/data/weather.xml'):
         if not path.is_file():
             raise FileNotFoundError(str(path))
     # Require the matching evaluator revision, otherwise empty scenarios fail after CARLA startup.
-    if 'MINEVLA_EMPTY_SCENARIOS_SUPPORTED = True' not in evaluator.read_text(encoding='utf-8'):
+    evaluator_text = evaluator.read_text(encoding='utf-8')
+    if ('MINEVLA_EMPTY_SCENARIOS_SUPPORTED = True' not in evaluator_text or
+            'MINEVLA_MINING_ENVIRONMENT_SUPPORTED = True' not in evaluator_text):
         raise RuntimeError('请同时替换本次 ZIP 中的 Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py')
+    # The ZIP intentionally reuses the user's existing mining collection source.
+    # Require the precise audited Git blobs (does not require git executable).
+    for rel, expected in COLLECTION_SOURCES.items():
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            raise FileNotFoundError('缺少矿区采集源码 {}，请同步 Git 提交 {}'.format(path,COLLECTION_REVISION))
+        data = path.read_bytes()
+        actual = hashlib.sha1(('blob {}\0'.format(len(data))).encode('ascii') + data).hexdigest()
+        if actual != expected:
+            raise RuntimeError('矿区采集源码版本不一致: {}\n请同步提交 {} 中的该文件，再进行评估。\nexpected={} actual={}'.format(path,COLLECTION_REVISION,expected,actual))
+    print('[MINE ENV] audited collection source files verified: '+COLLECTION_REVISION,flush=True)
     # B2D evaluator builds its CARLA launch command with shell=True and no quoting.
     if re.search(r'[\s\'"`$;&|<>\\]', str(CARLA_ROOT)):
         raise ValueError('当前原始 evaluator 不支持 CARLA_ROOT 中空格或 shell 特殊字符。请使用无空格的路径/符号链接。中文路径可以使用。')
@@ -157,7 +179,8 @@ def make_env(job, slot, save_path):
                SCENARIO_RUNNER_ROOT=str(REPO_ROOT/'Bench2Drive/scenario_runner'),
                WORK_DIR=str(REPO_ROOT), SAVE_PATH=str(save_path), ROUTES=job['xml'],
                CUDA_DEVICE_ORDER='PCI_BUS_ID', CUDA_VISIBLE_DEVICES=str(gpu),
-               PYTHONUNBUFFERED='1', DATAGEN='0')
+               PYTHONUNBUFFERED='1', DATAGEN='0',
+               MINEVLA_MINING_ENVIRONMENT='1', MINEVLA_TRAFFIC_SEED=str(job['seed']))
     # Use the same current Python/conda env. Never force the old py3.7 egg into py3.8/3.10.
     py_api = CARLA_ROOT/'PythonAPI/carla'
     tag = 'py{}.{}'.format(sys.version_info.major, sys.version_info.minor)
@@ -217,6 +240,14 @@ if Path(loaded.__file__).resolve() != agent:
     raise ImportError('Unexpected Agent file: {}'.format(loaded.__file__))
 print('[IMPORT OK] agent_simlingo: {}'.format(original.__file__), flush=True)
 print('[IMPORT OK] {}: {}'.format(agent.stem, loaded.__file__), flush=True)
+from team_code.minevla_environment import (MiningRouteScenario, MiningBackgroundBehavior,
+                                           validate_collection_imports, EGO_BLUEPRINT,
+                                           BACKGROUND_BLUEPRINTS)
+validate_collection_imports()
+if module.RouteScenario is not MiningRouteScenario:
+    raise ImportError('Evaluator did not activate mining RouteScenario')
+print('[IMPORT OK] mining environment: ego={} background={}'.format(EGO_BLUEPRINT,BACKGROUND_BLUEPRINTS), flush=True)
+print('[IMPORT OK] mining camera={} lidar={}'.format(loaded.CAMERA_POS,loaded.LIDAR_POS),flush=True)
 """
     print('Checking Agent and package imports before launching CARLA...', flush=True)
     try:
@@ -335,7 +366,14 @@ def job_identity(job, cfg):
                 checkpoint=str(CHECKPOINT.resolve()),checkpoint_size=stat.st_size,checkpoint_mtime_ns=stat.st_mtime_ns,
                 config_sha256=file_digest(cfg),agent_sha256=file_digest(AGENT),
                 inference_sha256=file_digest(REPO_ROOT/'team_code/minevla_inference.py'),
-                evaluator_sha256=file_digest(REPO_ROOT/'Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py'))
+                evaluator_sha256=file_digest(REPO_ROOT/'Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py'),
+                mining_environment_sha256=file_digest(REPO_ROOT/'team_code/minevla_environment.py'),
+                collection_revision=COLLECTION_REVISION,
+                collection_source_sha256={rel:file_digest(REPO_ROOT/rel) for rel in COLLECTION_SOURCES},
+                active_data_provider_sha256=file_digest(REPO_ROOT/'Bench2Drive/scenario_runner/srunner/scenariomanager/carla_data_provider.py'),
+                active_criteria_sha256=file_digest(REPO_ROOT/'Bench2Drive/scenario_runner/srunner/scenariomanager/scenarioatomics/atomic_criteria.py'),
+                agent_wrapper_sha256=file_digest(REPO_ROOT/'Bench2Drive/leaderboard/leaderboard/autoagents/agent_wrapper.py'),
+                controller_config_sha256=file_digest(REPO_ROOT/'team_code/config_simlingo.py'))
 
 
 def run_job(job, slot, evaluator, cfg, root):

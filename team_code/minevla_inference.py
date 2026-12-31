@@ -268,11 +268,12 @@ class RunRecorder:
     def __init__(self,root,options,meta):
         self.root=Path(root); self.root.mkdir(parents=True,exist_ok=False)
         self.options=dict(options); self.n_frames=0; self.n_predictions=0; self.n_language=0; self.n_sensor=0
-        folders={'rgb':'SAVE_RGB','lidar_bev':'SAVE_BEV_NPZ','lidar_bev_png':'SAVE_BEV_PNG',
+        self.n_topdown=0
+        folders={'rgb':'SAVE_RGB','rgb_topdown':'SAVE_TOPDOWN_RGB','lidar_bev':'SAVE_BEV_NPZ','lidar_bev_png':'SAVE_BEV_PNG',
                  'predictions':'SAVE_PREDICTIONS','language':'SAVE_LANGUAGE','measurements':'SAVE_MEASUREMENTS',
                  'boxes':'SAVE_BOUNDING_BOXES','lidar_raw':'SAVE_RAW_LIDAR'}
         for name,option in folders.items():
-            if options[option]: (self.root/name).mkdir()
+            if options.get(option,False): (self.root/name).mkdir()
         write_json(self.root/'inference_config.json',meta)
         write_json(self.root/'bev_config.json',BEV_CONFIG)
         self.files=[]
@@ -284,8 +285,10 @@ class RunRecorder:
         w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore'); w.writeheader(); f.flush()
         return w
 
-    def save(self,common,measurement,control,prediction,language,timing,jpeg,bev,boxes,raw_lidar,save_sensor):
+    def save(self,common,measurement,control,prediction,language,timing,jpeg,bev,boxes,raw_lidar,save_sensor,topdown_jpeg=None):
         stem='{:08d}'.format(common['frame_id']); opt=self.options
+        if save_sensor and opt.get('SAVE_TOPDOWN_RGB',False) and not topdown_jpeg:
+            raise ValueError('Missing synchronized top-down RGB for frame {}'.format(stem))
         self.n_frames+=1
         if opt['SAVE_MEASUREMENTS']:
             write_json(self.root/'measurements'/(stem+'.json'),dict(common,**measurement,control=control))
@@ -301,6 +304,9 @@ class RunRecorder:
             self.n_sensor+=1
             if opt['SAVE_RGB'] and jpeg is not None:
                 (self.root/'rgb'/(stem+'.jpg')).write_bytes(jpeg)
+            if opt.get('SAVE_TOPDOWN_RGB',False):
+                (self.root/'rgb_topdown'/(stem+'.jpg')).write_bytes(topdown_jpeg)
+                self.n_topdown+=1
             if opt['SAVE_BEV_NPZ'] and bev is not None:
                 np.savez_compressed(self.root/'lidar_bev'/(stem+'.npz'),bev=bev,
                     config_sha256=np.asarray(hashlib.sha256(json.dumps(BEV_CONFIG,sort_keys=True,allow_nan=False).encode('utf-8')).hexdigest()))
@@ -328,4 +334,5 @@ class RunRecorder:
             if not f.closed: f.close()
         write_json(self.root/'inference_summary.json',dict(control_frames=self.n_frames,
             prediction_frames=self.n_predictions,language_frames=self.n_language,sensor_frames=self.n_sensor,
+            topdown_rgb_frames=self.n_topdown,
             note='Official driving scores are saved by the Leaderboard evaluator, not by this recorder.'))
