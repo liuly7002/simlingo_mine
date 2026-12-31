@@ -346,13 +346,13 @@ class GlobalConfig:
     # -----------------------------------------------------------------------------
     # Sensor config
     # -----------------------------------------------------------------------------
-    self.lidar_pos = [0.0, 0.0, 7.0]  # x, y, z mounting position of the LiDAR  LiDAR的高度是修改这里的Z值
+    self.lidar_pos = [6, 0.0, 6.9]  # x, y, z mounting position of the LiDAR
     self.lidar_rot = [0.0, 0.0, -90.0]  # Roll Pitch Yaw of LiDAR in degree
     self.lidar_rotation_frequency = 10  # Number of Hz at which the Lidar operates
     # Number of points the LiDAR generates per second.
     # Change in proportion to the rotation frequency.
     self.lidar_points_per_second = 600000
-    self.camera_pos = [-1.5, 0.0, 2.0]  # x, y, z mounting position of the camera
+    self.camera_pos = [6, 0.0, 6.9]  # x, y, z mounting position of the camera
     self.camera_rot_0 = [0.0, 0.0, 0.0]  # Roll Pitch Yaw of camera 0 in degree
 
     # Therefore their size is smaller
@@ -388,7 +388,8 @@ class GlobalConfig:
     self.num_lidar_hits_for_detection_car = 1
     # How many pixels make up 1 meter in BEV grids
     # 1 / pixels_per_meter = size of pixel in meters
-    self.pixels_per_meter = 4.0
+    #self.pixels_per_meter = 4.0
+    self.pixels_per_meter = 5.0
     # Pixels per meter used in the semantic segmentation map during data collection.
     # On Town 13 2.0 is the highest that opencv can handle.
     self.pixels_per_meter_collection = 2.0

@@ -1,305 +1,442 @@
-# %%
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Local MineVLA evaluation launcher, adapted from start_eval_simlingo.py.
+The repository's Bench2Drive evaluator starts CARLA itself; no SLURM or extra
+server is launched here. All settings are at the top of this file.
+"""
+import csv
+import hashlib
+import json
 import os
-import subprocess
-import time
-import ujson
+import re
 import shutil
-from tqdm.autonotebook import tqdm
+import signal
+import socket
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from pathlib import Path
+from threading import Event
 
-# %%
-def get_num_jobs(job_name, username):
-    len_usrn = len(username)
-    num_running_jobs = int(
-        subprocess.check_output(
-            f"SQUEUE_FORMAT2='username:{len_usrn},name:130' squeue --sort V | grep {username} | grep {job_name} | wc -l",
-            shell=True,
-        ).decode('utf-8').replace('\n', ''))
+# ========================== 修改配置 ==========================
+REPO_ROOT = Path(__file__).resolve().parent  # 将本文件放在 simlingo_mine 根目录
+CARLA_ROOT = Path('/media/kemove/新加卷/carla/CARLA_0.9.15-dirty')
+CHECKPOINT = Path('/media/kemove/8T/ll/2/outputs/2026_12_28_18_15_07_minevla_seed_9876/checkpoints/epoch-08.ckpt')
+AGENT = REPO_ROOT / 'team_code/agent_minevla.py'
+# 矿区验证路线目录（用户确认包含 22 个 XML 文件）。
+ROUTE_DIR = Path('/media/kemove/8T/ll/2/datasets/routes/mine_val')
+ROUTE_XML = ROUTE_DIR / '0325_3_jianbian.xml'  # 单路线测试；全量评估设为 None
+MAX_ROUTES = 1   # 首次测试一条路线；None = 全部路线（按 XML 中 route id 计数）
+SEEDS = (1,)     # Traffic Manager seed；重复实验可设 (1, 2, 3)
+OUTPUT_ROOT = Path('/media/kemove/8T/ll/2/outputs/minevla_closed_loop')
+RUN_NAME = 'minevla_epoch08'  # 不同模型或实验建议使用不同名称
+# (CUDA 物理 GPU 索引, CARLA graphicsadapter 索引)。默认单卡串行验证。
+GPU_SLOTS = ((0, 0),)
+# 确认 CUDA 和 Vulkan 编号对应、单卡显存足够后，可设 ((0,0),(1,1),(2,2),(3,3))。
+MAX_ATTEMPTS = 2  # 总尝试次数（只重试程序/仿真故障，不重试正常驾驶失败）
+SKIP_COMPLETED = True
+CLIENT_TIMEOUT_S = 600
+JOB_TIMEOUT_HOURS = 8  # 每条路线的实际运行时长上限；0 为不限时
+RPC_PORT_START = 20000
+TM_PORT_START = 30000
+PORT_SLOT_STRIDE = 100
+POLL_SECONDS = 2
+# ===============================================================
+
+STOP = Event()
+FAILURE_MARKERS = ('simulation crashed', 'agent crashed', "agent couldn't be set up",
+                   'agent could not be set up', "agent's sensors were invalid",
+                   'sensor configuration invalid', 'tickruntime')
+
+
+def atomic_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    os.replace(str(tmp), str(path))
+
+
+def read_json(path):
     try:
-        with open('max_num_jobs.txt', 'r', encoding='utf-8') as f:
-            max_num_parallel_jobs = int(f.read())
-    except:
-        max_num_parallel_jobs = 1
-
-    return num_running_jobs, max_num_parallel_jobs
-
-# %%
-def bash_file_bench2drive(job, port, tm_port, partition_name):
-    cfg = job["cfg"]
-    route = job["route"]
-    route_id = job["route_id"]
-    seed = job["seed"]
-    viz_path = job["viz_path"]
-    result_file = job["result_file"]
-    log_file = job["log_file"]
-    err_file = job["err_file"]
-    job_file = job["job_file"]
-
-    with open(job_file, 'w', encoding='utf-8') as rsh:
-            rsh.write(f'''#!/bin/bash
-#SBATCH --job-name={cfg["agent"]}_{seed}_{cfg["benchmark"]}_{route_id}
-#SBATCH --partition={partition_name}
-#SBATCH -o {log_file}
-#SBATCH -e {err_file}
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=40gb
-#SBATCH --time=3-00:00
-#SBATCH --gres=gpu:1
-
-echo JOB ID $SLURM_JOB_ID
-
-source ~/.bashrc
-. ~/software/anaconda3/etc/profile.d/conda.sh # idk why i need to do this, bashrc should be enough
-conda activate simlingo # TODO: change to your conda env
-cd {cfg["repo_root"]}
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
 
 
-export CARLA_ROOT={cfg["carla_root"]}
-export PYTHONPATH=$PYTHONPATH:{cfg["carla_root"]}/PythonAPI/carla
-export PYTHONPATH=$PYTHONPATH:{cfg["carla_root"]}/PythonAPI/carla/dist/carla-0.9.15-py3.7-linux-x86_64.egg
-export PYTHONPATH=$PYTHONPATH:{cfg["repo_root"]}/Bench2Drive/leaderboard
-export PYTHONPATH=$PYTHONPATH:{cfg["repo_root"]}/Bench2Drive/scenario_runner
-export SCENARIO_RUNNER_ROOT={cfg["repo_root"]}/Bench2Drive/scenario_runner
-
-export SAVE_PATH={viz_path}
+def file_digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-python -u {cfg["repo_root"]}/Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py --routes={route} \
---repetitions=1 \
---track=SENSORS \
---checkpoint={result_file} \
---timeout=600 \
---agent={cfg["agent_file"]} \
---agent-config={cfg["checkpoint"]} \
---traffic-manager-seed={seed} \
---port={port} \
---traffic-manager-port={tm_port}
-''')
+def safe_name(s):
+    return re.sub(r'[^\w.-]+', '_', str(s), flags=re.UNICODE).strip('._') or 'route'
 
 
-# %%
-def get_running_jobs():
-    running_jobs = subprocess.check_output(f'squeue --me',shell=True).decode('utf-8').splitlines()
-    running_jobs = set(x.strip().split(" ")[0] for x in running_jobs[1:])
-    return running_jobs
-
-# %%
-def filter_completed(jobs):
-    filtered_jobs = []
-
-    running_jobs = get_running_jobs()
-    for job in jobs:
-
-        # If job is running we keep it in list (other function does killing)
-        if "job_id" in job:
-           if job["job_id"] in running_jobs:
-              filtered_jobs.append(job)
-              continue
-
-        # Keep failed jobs to resubmit
-        result_file = job["result_file"]
-        if os.path.exists(result_file):
-            try:
-                with open(result_file, "r") as f:
-                    evaluation_data = ujson.load(f)
-            except:
-                if job["tries"] > 0:
-                    filtered_jobs.append(job)
-                    continue
-
-
-            progress = evaluation_data['_checkpoint']['progress']
-
-            need_to_resubmit = False
-            if len(progress) < 2 or progress[0] < progress[1]:
-                need_to_resubmit = True
-            else:
-                for record in evaluation_data['_checkpoint']['records']:
-                    if record['status'] == 'Failed - Agent couldn\'t be set up':
-                        need_to_resubmit = True
-                    elif record['status'] == 'Failed':
-                        need_to_resubmit = True
-                    elif record['status'] == 'Failed - Simulation crashed':
-                        need_to_resubmit = True
-                    elif record['status'] == 'Failed - Agent crashed':
-                        need_to_resubmit = True
-
-            if need_to_resubmit and job["tries"] > 0:
-                filtered_jobs.append(job)
-        # Results file doesnt exist
-        elif job["tries"] > 0:
-            filtered_jobs.append(job)
-    return filtered_jobs
-
-# %%
-def kill_dead_jobs(jobs):
-
-    running_jobs = get_running_jobs()
-
-    for job in jobs:
-
-        if "job_id" in job:
-            job_id = job["job_id"]
-
-        elif os.path.exists(job["log_file"]):
-            with open(job["log_file"], "r") as f:
-                job_id = f.readline().strip().replace("JOB ID ", "")
-        
-        else:
-            continue
-
-        if job_id not in running_jobs:
-            continue
-
-        log = job["log_file"]
-        if not os.path.exists(job["log_file"]):
-            continue
-
-        with open(log) as f:
-            lines = f.readlines()
-        if len(lines)==0:
-            continue
-
-        # TODO this needs to be improved, maybe also consider the err file?
-        if any(["Watchdog exception" in line for line in lines]) or \
-            "Engine crash handling finished; re-raising signal 11 for the default handler. Good bye.\n" in lines or \
-            "[91mStopping the route, the agent has crashed:\n" in lines:
-
-            subprocess.Popen(f"scancel {job_id}", shell=True)
-
-configs = [
-    {
-    "agent": "simlingo",
-    "checkpoint": "/PATH/TO/REPO/outputs/simlingo/checkpoints/epoch=013.ckpt/pytorch_model.pt",
-    "benchmark": "bench2drive",
-    "route_path": "/PATH/TO/REPO/leaderboard/data/bench2drive_split",
-    "seeds": [1,2,3], # TODO: change depending on how many eval seeds you wanna run (paper uses one eval seed on three train seeds)
-    "tries": 2,
-    "out_root": "/PATH/TO/REPO/eval_results/Bench2Drive",
-    "carla_root": "~/software/carla0915",
-    "repo_root": "/PATH/TO/REPO",
-    "agent_file": "/PATH/TO/REPO/team_code/agent_simlingo.py",
-    "team_code": "team_code",
-    "agent_config": "not_used",
-    "username": "YOUR_USERNAME"
-    }
-    ] # TODO: change to your paths and model, you can add multiple configs here, whch get evaluated after each other
-
-
-# %%
-job_queue = []
-for cfg_idx, cfg in enumerate(configs):
-    route_path = cfg["route_path"]
-    routes = [x for x in os.listdir(route_path) if x[-4:]==".xml"] #########################################
-
-    if cfg["benchmark"] == "bench2drive":
-        fill_zeros = 3
-    else: 
-        fill_zeros = 2
-
-    for seed in cfg["seeds"]:
-        seed = str(seed)
-
-        base_dir = os.path.join(cfg["out_root"], cfg["agent"], cfg["benchmark"], seed)
-        os.makedirs(os.path.join(base_dir, "run"), exist_ok=True)
-        os.makedirs(os.path.join(base_dir, "res"), exist_ok=True)
-        os.makedirs(os.path.join(base_dir, "out"), exist_ok=True)
-        os.makedirs(os.path.join(base_dir, "err"), exist_ok=True)
-
+def discover_routes():
+    if ROUTE_XML is not None:
+        files = [Path(ROUTE_XML).expanduser().resolve()]
+    else:
+        root = Path(ROUTE_DIR).expanduser().resolve()
+        if not root.is_dir():
+            raise FileNotFoundError('矿区评估路线目录不存在，请修改 ROUTE_DIR 或 ROUTE_XML: {}'.format(root))
+        files = sorted(root.rglob('*.xml'))
+    if not files:
+        raise RuntimeError('没有找到评估路线 XML')
+    jobs = []
+    for path in files:
+        root = ET.parse(path).getroot()
+        routes = list(root.iter('route'))
+        if not routes:
+            raise ValueError('XML 中没有 <route>: {}'.format(path))
+        ids = set()
+        digest = file_digest(path)
         for route in routes:
-            route_id = route.split("_")[-1][:-4].zfill(fill_zeros)
-            route = os.path.join(route_path, route)
+            rid = route.get('id', '')
+            if not rid.isdigit() or rid in ids or not route.get('town'):
+                raise ValueError('Bench2Drive 需要唯一数字 route id 和 town: {} id={}'.format(path, rid))
+            ids.add(rid)
+            wp = route.find('waypoints')
+            if wp is None or len(list(wp.iter('position'))) < 2:
+                raise ValueError('缺少至少两个 waypoints/position: {} id={}'.format(path, rid))
+            for pos in wp.iter('position'):
+                for axis in ('x', 'y', 'z'):
+                    float(pos.attrib[axis])
+            scenarios = route.find('scenarios')
+            # An empty <scenarios /> is a valid ordinary mining route.
+            # The patched evaluator uses NoScenario only as a statistics/name label.
+            if scenarios is None:
+                raise ValueError('缺少 <scenarios> 节点（允许空节点 <scenarios />）: {} id={}'.format(path, rid))
+            ident = hashlib.sha256(str(path).encode('utf-8')).hexdigest()[:10]
+            jobs.append(dict(xml=str(path), route_id=rid, town=route.get('town'),
+                             xml_sha256=digest, key='{}_r{}_{}'.format(safe_name(path.stem), rid, ident)))
+    if MAX_ROUTES is not None:
+        if MAX_ROUTES < 1:
+            raise ValueError('MAX_ROUTES must be positive or None')
+        jobs = jobs[:MAX_ROUTES]
+    return [dict(j, seed=int(seed)) for seed in SEEDS for j in jobs]
 
-            viz_path = os.path.join(base_dir, "viz", route_id)
-            os.makedirs(viz_path, exist_ok=True)
 
-            result_file = os.path.join(base_dir, "res", f"{route_id}_res.json")
-            log_file = os.path.join(base_dir, "out", f"{route_id}_out.log")
-            err_file = os.path.join(base_dir, "err", f"{route_id}_err.log")
+def preflight():
+    evaluator = REPO_ROOT / 'Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py'
+    cfg = CHECKPOINT.parent.parent / '.hydra/config.yaml'
+    for path in (CARLA_ROOT / 'CarlaUE4.sh', evaluator, AGENT,
+                 REPO_ROOT / 'team_code/minevla_inference.py',
+                 REPO_ROOT / 'team_code/agent_simlingo.py',
+                 REPO_ROOT / 'team_code/__init__.py', CHECKPOINT, cfg,
+                 REPO_ROOT / 'leaderboard/data/weather.xml'):
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+    # Require the matching evaluator revision, otherwise empty scenarios fail after CARLA startup.
+    if 'MINEVLA_EMPTY_SCENARIOS_SUPPORTED = True' not in evaluator.read_text(encoding='utf-8'):
+        raise RuntimeError('请同时替换本次 ZIP 中的 Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py')
+    # B2D evaluator builds its CARLA launch command with shell=True and no quoting.
+    if re.search(r'[\s\'"`$;&|<>\\]', str(CARLA_ROOT)):
+        raise ValueError('当前原始 evaluator 不支持 CARLA_ROOT 中空格或 shell 特殊字符。请使用无空格的路径/符号链接。中文路径可以使用。')
+    if not GPU_SLOTS or len({x[0] for x in GPU_SLOTS}) != len(GPU_SLOTS) or len({x[1] for x in GPU_SLOTS}) != len(GPU_SLOTS):
+        raise ValueError('GPU_SLOTS must use distinct CUDA and graphicsadapter indices')
+    if not SEEDS or len(set(SEEDS)) != len(SEEDS) or MAX_ATTEMPTS < 1:
+        raise ValueError('Invalid seeds or retry count')
+    if PORT_SLOT_STRIDE < 10 or max(RPC_PORT_START, TM_PORT_START) + len(GPU_SLOTS)*PORT_SLOT_STRIDE >= 65535:
+        raise ValueError('Invalid port ranges')
+    if abs(RPC_PORT_START - TM_PORT_START) < len(GPU_SLOTS)*PORT_SLOT_STRIDE:
+        raise ValueError('RPC/TM port ranges overlap')
+    return evaluator, cfg
 
-            job_file = os.path.join(base_dir, "run", f'eval_{route_id}.sh')
-            
-            job = {
-                "cfg": cfg,
-                "route": route,
-                "route_id": route_id,
-                "seed": seed,
-                "viz_path": viz_path,
-                "result_file": result_file,
-                "log_file": log_file,
-                "err_file": err_file,
-                "job_file": job_file,
-                "tries": cfg["tries"]
-            }
 
-            job_queue.append(job)
+def make_env(job, slot, save_path):
+    gpu, adapter = GPU_SLOTS[slot]
+    env = os.environ.copy()
+    env.update(CARLA_ROOT=str(CARLA_ROOT), CARLA_SERVER=str(CARLA_ROOT/'CarlaUE4.sh'),
+               LEADERBOARD_ROOT=str(REPO_ROOT/'Bench2Drive/leaderboard'),
+               SCENARIO_RUNNER_ROOT=str(REPO_ROOT/'Bench2Drive/scenario_runner'),
+               WORK_DIR=str(REPO_ROOT), SAVE_PATH=str(save_path), ROUTES=job['xml'],
+               CUDA_DEVICE_ORDER='PCI_BUS_ID', CUDA_VISIBLE_DEVICES=str(gpu),
+               PYTHONUNBUFFERED='1', DATAGEN='0')
+    # Use the same current Python/conda env. Never force the old py3.7 egg into py3.8/3.10.
+    py_api = CARLA_ROOT/'PythonAPI/carla'
+    tag = 'py{}.{}'.format(sys.version_info.major, sys.version_info.minor)
+    eggs = sorted((py_api/'dist').glob('carla-*{}-linux-x86_64.egg'.format(tag)))
+    # Both repository root and Bench2Drive/leaderboard contain a regular
+    # Python package named team_code. Root must precede Bench2Drive or
+    # imports of team_code.agent_simlingo resolve to the wrong package.
+    # The root leaderboard and scenario_runner directories are containers,
+    # not the actual Python packages; retain the explicit Bench2Drive paths.
+    paths = [str(REPO_ROOT), str(REPO_ROOT/'Bench2Drive/leaderboard'),
+             str(REPO_ROOT/'Bench2Drive/scenario_runner'),
+             str(REPO_ROOT/'team_code'), str(py_api)]
+    if eggs:
+        paths.append(str(eggs[0]))
+    if env.get('PYTHONPATH'):
+        paths.append(env['PYTHONPATH'])
+    env['PYTHONPATH'] = os.pathsep.join(paths)
+    return env
 
-# %%
-carla_world_ports = set(range(10000, 20000, 50))
-carla_streaming_ports = set(range(20000, 30000, 50))
-carla_tm_ports = set(range(30000, 40000, 50))
 
-# %%
-jobs = len(job_queue)
-progress = tqdm(total = jobs)
-partition_name = "2080-galvani"
-while job_queue:
-    kill_dead_jobs(job_queue)
-    job_queue = filter_completed(job_queue)
+def check_agent_import(job, evaluator, save_path):
+    """Verify actual imports in the same environment before starting CARLA.
 
-    progress.update(jobs - len(job_queue) - progress.n)
+    Importing the evaluator as a module does not execute its main() and
+    importing the Agent does not construct it or load model weights.
+    """
+    env = make_env(job, 0, save_path)
+    code = r"""
+import importlib
+import importlib.util
+import sys
+from pathlib import Path
+root = Path(sys.argv[1]).resolve()
+evaluator = Path(sys.argv[2]).resolve()
+agent = Path(sys.argv[3]).resolve()
+# Match evaluator launch path and import order.
+sys.path[0] = str(evaluator.parent)
+spec = importlib.util.spec_from_file_location('_minevla_evaluator_preflight', str(evaluator))
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+sys.path.insert(0, str(agent.parent))
+import team_code
+import leaderboard
+import srunner
+for package, expected in (
+    (team_code, root/'team_code'),
+    (leaderboard, root/'Bench2Drive/leaderboard/leaderboard'),
+    (srunner, root/'Bench2Drive/scenario_runner/srunner'),
+):
+    actual = Path(package.__file__).resolve().parent
+    if actual != expected.resolve():
+        raise ImportError('{} resolved to {}; expected {}'.format(package.__name__, actual, expected))
+    print('[IMPORT OK] {}: {}'.format(package.__name__, actual), flush=True)
+original = importlib.import_module('team_code.agent_simlingo')
+loaded = importlib.import_module(agent.stem)
+if Path(loaded.__file__).resolve() != agent:
+    raise ImportError('Unexpected Agent file: {}'.format(loaded.__file__))
+print('[IMPORT OK] agent_simlingo: {}'.format(original.__file__), flush=True)
+print('[IMPORT OK] {}: {}'.format(agent.stem, loaded.__file__), flush=True)
+"""
+    print('Checking Agent and package imports before launching CARLA...', flush=True)
+    try:
+        completed = subprocess.run([sys.executable, '-u', '-c', code, str(REPO_ROOT),
+                                    str(evaluator), str(AGENT)],
+                                   cwd=str(REPO_ROOT), env=env, timeout=180)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('Agent import preflight timed out; CARLA was not started.') from exc
+    if completed.returncode != 0:
+        raise RuntimeError('Agent import preflight failed (exit={}); fix the traceback above. CARLA was not started.'.format(completed.returncode))
 
-    running_jobs = get_running_jobs()
 
-    used_ports = set()
-    for job in job_queue:
-        if "job_id" in job and job["job_id"] in running_jobs:
-            used_ports.update(job["ports"])
+def ports_free(ports):
+    sockets = []
+    try:
+        for p in ports:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sockets.append(s)
+            s.bind(('0.0.0.0', p))
+        return True
+    except OSError:
+        return False
+    finally:
+        for s in sockets:
+            s.close()
 
-    with open('max_num_jobs.txt', 'r', encoding='utf-8') as f:
-        max_num_parallel_jobs = int(f.read())
 
-    if len(running_jobs) >= max_num_parallel_jobs:
-        time.sleep(5)
-        continue
+def choose_ports(slot):
+    rpc = RPC_PORT_START + slot*PORT_SLOT_STRIDE
+    tm = TM_PORT_START + slot*PORT_SLOT_STRIDE
+    # CARLA also occupies adjacent streaming/secondary ports.
+    for offset in range(0, PORT_SLOT_STRIDE-4, 4):
+        if ports_free([rpc+offset+i for i in range(3)] + [tm+offset]):
+            return rpc+offset, tm+offset
+    raise RuntimeError('No free RPC/streaming/TM ports for slot {}'.format(slot))
 
-    for job in job_queue:
-        if job["tries"] <= 0:
-            continue
 
-        if "job_id" in job and job["job_id"] in running_jobs: # Das funktioniert nicht wenn man neu startet...
-            continue
+def result_valid(result, rc):
+    if rc != 0 or not isinstance(result, dict):
+        return False, 'evaluator exit={} or missing result'.format(rc)
+    cp = result.get('_checkpoint', {})
+    records = cp.get('records', [])
+    progress = cp.get('progress', [])
+    if progress != [1, 1] or len(records) != 1:
+        return False, 'incomplete route progress/record'
+    status = str(records[0].get('status', '')).lower()
+    if result.get('entry_status') != 'Finished' or not status or status == 'started':
+        return False, 'entry_status={} route_status={}'.format(result.get('entry_status'), status)
+    if any(mark in status for mark in FAILURE_MARKERS):
+        return False, 'infrastructure failure: '+status
+    scores = records[0].get('scores', {})
+    if not all(isinstance(scores.get(k), (int,float)) for k in ('score_route','score_penalty','score_composed')):
+        return False, 'missing scores'
+    # 'Failed' (e.g. route blocked/deviation/timeout) is a legitimate driving result.
+    return True, records[0].get('status', '')
 
-        if os.path.exists(job["log_file"]):
-            with open(job["log_file"], "r") as f:
-                job_id = f.readline().strip().replace("JOB ID ", "")
-                if job_id in running_jobs:
-                    print(f"{job['log_file']} already started.")
-                    continue
 
-        # Need to submit this job
-        # Make bash file:
-        carla_world_port_start = next(iter(carla_world_ports.difference(used_ports)))
-        carla_streaming_port_start = next(iter(carla_streaming_ports.difference(used_ports)))
-        carla_tm_port_start = next(iter(carla_tm_ports.difference(used_ports)))
+def owned_groups(root_pid):
+    # The original evaluator launches CARLA in its own process group (setsid).
+    # Track only descendants of our evaluator; never pkill CARLA globally.
+    try:
+        rows = subprocess.check_output(['ps','-eo','pid=,ppid=,pgid='], text=True).splitlines()
+        entries = [tuple(map(int,r.split())) for r in rows if len(r.split())==3]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return set()
+    pids = {root_pid}
+    while True:
+        children = {p for p, pp, pg in entries if pp in pids} - pids
+        if not children: break
+        pids.update(children)
+    return {pg for p,pp,pg in entries if p in pids and pg != os.getpgrp()}
 
-        if job["cfg"]["benchmark"].lower() == "bench2drive":
-            bash_file_bench2drive(job, carla_tm_port_start, carla_world_port_start, partition_name)
-            job["ports"] = {carla_world_port_start, carla_tm_port_start}
-        else:
-            raise NotImplementedError(f"Benchmark {job['cfg']['benchmark']} not implemented.")
 
-        # submit
-        shutil.rmtree(job["viz_path"])
-        os.mkdir(job["viz_path"])
-        job_id = subprocess.check_output(f'sbatch {job["job_file"]}', shell=True).decode('utf-8').strip().rsplit(' ', maxsplit=1)[-1]
-        
-        job["job_id"] = job_id
-        job["tries"] -= 1
+def signal_groups(groups, sig):
+    for group in groups:
+        try: os.killpg(group, sig)
+        except ProcessLookupError: pass
+        except PermissionError: pass
 
-        print(f'submit {job["job_file"]}')
-        print(len(job_queue))
-        break
 
-    time.sleep(10)
+def run_process(cmd, env, attempt):
+    start = time.monotonic()
+    timeout = JOB_TIMEOUT_HOURS*3600 if JOB_TIMEOUT_HOURS else None
+    groups = set()
+    with (attempt/'stdout.log').open('w', encoding='utf-8') as out, (attempt/'stderr.log').open('w', encoding='utf-8') as err:
+        proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env, stdout=out, stderr=err, start_new_session=True)
+        groups.add(proc.pid)
+        try:
+            while proc.poll() is None:
+                groups.update(owned_groups(proc.pid))
+                if STOP.is_set() or (timeout and time.monotonic()-start > timeout):
+                    # Graceful interrupt lets the evaluator run its own cleanup.
+                    signal_groups({proc.pid}, signal.SIGINT)
+                    try: proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired: pass
+                    signal_groups(groups, signal.SIGTERM)
+                    try: proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired: pass
+                    signal_groups(groups, signal.SIGKILL)
+                    proc.wait()
+                    return -130 if STOP.is_set() else -124
+                time.sleep(POLL_SECONDS)
+            return proc.returncode
+        finally:
+            # No other evaluator shares these groups. Normally atexit has already killed CARLA.
+            signal_groups(groups, signal.SIGTERM)
+            if proc.poll() is None:
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired: pass
+            signal_groups(groups, signal.SIGKILL)
+
+
+def job_identity(job, cfg):
+    stat = CHECKPOINT.stat()
+    return dict(xml=job['xml'],xml_sha256=job['xml_sha256'],route_id=job['route_id'],seed=job['seed'],
+                checkpoint=str(CHECKPOINT.resolve()),checkpoint_size=stat.st_size,checkpoint_mtime_ns=stat.st_mtime_ns,
+                config_sha256=file_digest(cfg),agent_sha256=file_digest(AGENT),
+                inference_sha256=file_digest(REPO_ROOT/'team_code/minevla_inference.py'),
+                evaluator_sha256=file_digest(REPO_ROOT/'Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py'))
+
+
+def run_job(job, slot, evaluator, cfg, root):
+    base = root / ('seed_{}'.format(job['seed'])) / job['key']
+    base.mkdir(parents=True, exist_ok=True)
+    identity = job_identity(job, cfg)
+    result_path = base/'results.json'
+    complete = read_json(base/'completed.json')
+    if SKIP_COMPLETED and isinstance(complete,dict) and complete.get('identity') == identity:
+        ok, status = result_valid(read_json(result_path), 0)
+        if ok:
+            print('[SKIP] {} seed={} {}'.format(job['key'],job['seed'],status),flush=True)
+            return dict(job, outcome='completed', status=status, result=str(result_path), skipped=True)
+    # Do not let a stale success appear to be from a new experiment.
+    for p in (result_path, base/'completed.json'):
+        if p.exists():
+            archive = base/('previous_{}_{}'.format(time.time_ns(),p.name))
+            p.rename(archive)
+    reason = 'not started'
+    for i in range(MAX_ATTEMPTS):
+        if STOP.is_set(): break
+        attempt = base/('attempt_{}_{}'.format(time.strftime('%Y%m%d_%H%M%S'),time.time_ns()))
+        attempt.mkdir()
+        save_path = attempt/'recordings'; save_path.mkdir()
+        rpc, tm = choose_ports(slot)
+        gpu, adapter = GPU_SLOTS[slot]
+        command = [sys.executable,'-u',str(evaluator),'--routes',job['xml'],
+                   '--routes-subset',job['route_id'],'--repetitions','1','--track','SENSORS',
+                   '--checkpoint',str(attempt/'results.json'),'--debug-checkpoint',str(attempt/'live_results.txt'),
+                   '--timeout',str(CLIENT_TIMEOUT_S),'--agent',str(AGENT),'--agent-config',str(CHECKPOINT),
+                   '--traffic-manager-seed',str(job['seed']),'--port',str(rpc),'--traffic-manager-port',str(tm),
+                   '--gpu-rank',str(adapter),'--debug','0']
+        # Do not pass --resume False: B2D uses type=bool, and bool('False') is True.
+        env = make_env(job, slot, save_path)
+        atomic_json(attempt/'launch.json',dict(identity=identity,argv=command,cuda_gpu=gpu,graphicsadapter=adapter,
+                                             requested_rpc_port=rpc,requested_tm_port=tm,save_path=str(save_path)))
+        print('[RUN] {} seed={} GPU={} adapter={} attempt={}/{}\n      {}'.format(job['key'],job['seed'],gpu,adapter,i+1,MAX_ATTEMPTS,attempt),flush=True)
+        rc = run_process(command,env,attempt)
+        result = read_json(attempt/'results.json')
+        ok, reason = result_valid(result,rc)
+        atomic_json(attempt/'attempt_status.json',dict(returncode=rc,valid_result=ok,status=reason))
+        if ok:
+            atomic_json(result_path,result)
+            atomic_json(base/'completed.json',dict(identity=identity,attempt=str(attempt),status=reason))
+            print('[DONE] {} {}'.format(job['key'],reason),flush=True)
+            return dict(job,outcome='completed',status=reason,result=str(result_path),skipped=False)
+        print('[ERROR] {}: {} (logs: {})'.format(job['key'],reason,attempt),flush=True)
+    return dict(job,outcome='interrupted' if STOP.is_set() else 'error',status=reason,result=None,skipped=False)
+
+
+def write_summary(root, rows):
+    atomic_json(root/'evaluation_summary.json',rows)
+    records = []
+    for row in rows:
+        rec = {k:row.get(k) for k in ('key','xml','route_id','town','seed','outcome','status','result')}
+        if row.get('result'):
+            result = read_json(Path(row['result']))
+            scores = result['_checkpoint']['records'][0]['scores']
+            rec.update({k:scores.get(k) for k in ('score_route','score_penalty','score_composed')})
+        records.append(rec)
+    keys = ['key','xml','route_id','town','seed','outcome','status','result','score_route','score_penalty','score_composed']
+    with (root/'evaluation_summary.csv').open('w',newline='',encoding='utf-8-sig') as f:
+        w=csv.DictWriter(f,fieldnames=keys); w.writeheader(); w.writerows(records)
+
+
+def main():
+    evaluator,cfg = preflight()
+    jobs = discover_routes()
+    root = (OUTPUT_ROOT/RUN_NAME).resolve(); root.mkdir(parents=True,exist_ok=True)
+    print('Python: {}\nCARLA: {}\nAgent: {}\nCheckpoint: {}\nRoutes x seeds: {}\nGPU slots: {}\nOutputs: {}'.format(sys.executable,CARLA_ROOT,AGENT,CHECKPOINT,len(jobs),GPU_SLOTS,root),flush=True)
+    # SAVE_PATH must be set for the evaluator's local sensor configuration.
+    # This directory is for imports only; no driving samples are produced here.
+    check_agent_import(jobs[0], evaluator, root)
+    print('Evaluator starts its own CARLA. Do not launch another CARLA using the same GPU/ports.',flush=True)
+    pending=deque(jobs); free=deque(range(len(GPU_SLOTS))); active={}; rows=[]
+    with ThreadPoolExecutor(max_workers=len(GPU_SLOTS)) as pool:
+        try:
+            while pending or active:
+                while pending and free and not STOP.is_set():
+                    slot=free.popleft(); job=pending.popleft()
+                    active[pool.submit(run_job,job,slot,evaluator,cfg,root)]=(slot,job)
+                if not active: break
+                done,_=wait(active,timeout=1,return_when=FIRST_COMPLETED)
+                for f in done:
+                    slot,job=active.pop(f); free.append(slot)
+                    try: rows.append(f.result())
+                    except Exception as e:
+                        print('[ERROR] {}: {}'.format(job['key'],e),flush=True)
+                        rows.append(dict(job,outcome='error',status=str(e),result=None,skipped=False))
+                    write_summary(root,rows)
+        except KeyboardInterrupt:
+            print('\nInterrupted; stopping owned evaluator processes...',flush=True); STOP.set()
+            for f,(slot,job) in active.items():
+                try: rows.append(f.result())
+                except Exception as e: rows.append(dict(job,outcome='error',status=str(e),result=None))
+        finally:
+            for job in pending: rows.append(dict(job,outcome='not_run',status='interrupted',result=None))
+            write_summary(root,rows)
+    print('Finished: {}/{} valid evaluation results. {}'.format(sum(r['outcome']=='completed' for r in rows),len(jobs),root),flush=True)
+    return 0 if len(rows)==len(jobs) and all(r['outcome']=='completed' for r in rows) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

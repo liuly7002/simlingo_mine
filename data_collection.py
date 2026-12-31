@@ -88,7 +88,7 @@ bash {carla_root}/CarlaUE4.sh --world-port=$FREE_WORLD_PORT -RenderOffScreen -no
 CARLA_PID=$!
 
 # Give CARLA time to boot, No data is recorded during this period.
-sleep 20
+sleep 60
 
 {run_command}
 """
@@ -200,15 +200,15 @@ if __name__ == "__main__":
     repetitions = 1               # 重复收集的结束
     repetition_start = 0          # 重复收集的开始
 
-    code_root   = r"/home/kemove/ll/simlingo_liulei"                  # 修改位置1：项目根目录
-    carla_root  = "/home/kemove/ll/simlingo/carla0915"                # 修改位置2：carla根目录
-    root_folder = r"/home/kemove/ll/database/"                        # 修改位置3：数据集存放的根目录
+    code_root   = r"/media/a/新加卷/simlingo_mine"                  # 修改位置1：项目根目录
+    carla_root  = "/media/a/新加卷/carla/CARLA_0.9.15-dirty"                # 修改位置2：carla根目录
+    root_folder = "/home/a/simlingo_mine/dataest/val/03255/"                    # 修改位置3：数据集存放的根目录4
 
     date = datetime.today().strftime("%Y_%m_%d_%H_%M_%S")             # 时间格式:年_月_日
     dataset_name = "simlingo_v2_" + date                              # 文件夹命名格式(示例): simlingo_v2_2026_02_27
     data_save_directory = root_folder + dataset_name                  # 收集数据集存放的位置: database/simlingo_v2_2026_02_27/
 
-    route_folder = f"/home/kemove/ll/data/simlingo"                   # 修改位置4：收集路线文件(.xml)存放的位置
+    route_folder = f"/home/a/simlingo_mine/routes"                   # 修改位置4：收集路线文件(.xml)存放的位置
     if not DEBUG:
         ####################### 加载多条收集路线 #######################
         routes_train = glob.glob(f"{route_folder}/mine_train/*.xml", recursive=True)     # 训练路线的 .xml 文件
@@ -219,7 +219,7 @@ if __name__ == "__main__":
     else:  # true for debug
         ####################### 加载一条收集路线 #######################
         print("[Debug] There's only one route, which makes debugging easier ......")
-        routes = ["/home/kemove/ll/A论文/露天矿山VLA/data/simlingo/mine_train/1tu3_wandao.xml"]  # 修改位置5：收集路线文件(.xml)存放的位置
+        routes = ["/home/a/simlingo_mine/routes/mine_val/0325_5_zonghe.xml"]  # 修改位置5：收集路线文件(.xml)存放的位置
 
     if len(routes) == 0:
         raise RuntimeError(f"No route xml found under: {route_folder}")
@@ -257,12 +257,13 @@ if __name__ == "__main__":
             print(f"[Debug] Town from XML = {town}")
 
 
-            scenario_type = route.split("/")[-5:-1]
-            scenario_type = "/".join(scenario_type)
+            #scenario_type = route.split("/")[-5:-1]
+            #scenario_type = "/".join(scenario_type)
+            scenario_type = Path(route).parent.name
             routefile_number = Path(route).stem  # e.g., 22_0
 
-            ckpt_endpoint = f"{code_root}/{data_save_directory}/results/{scenario_type}/{routefile_number}_result.json"
-            save_path = f"{code_root}/{data_save_directory}/data/{scenario_type}"
+            ckpt_endpoint = f"{data_save_directory}/results/{scenario_type}/{routefile_number}_result.json"
+            save_path = f"{data_save_directory}/data/{scenario_type}"
             Path(save_path).mkdir(parents=True, exist_ok=True)
             print(f"[Debug] Ckpt save path = {ckpt_endpoint}")
             print(f"[Debug] Data save path = {save_path}")

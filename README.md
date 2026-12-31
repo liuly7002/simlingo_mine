@@ -26,3 +26,13 @@ export WORK_DIR=/home/kemove/ll/simlingo_liulei          # 当前项目的根目
     
         routes = ["/home/kemove/ll/A论文/露天矿山VLA/data/simlingo/mine_train/1tu3_wandao.xml"]  # 修改位置5：收集路线文件(.xml)存放的位置
 ```
+
+## 二、训练
+
+```bash
+conda activate simlingo
+
+cd /media/kemove/8T/ll/2/simlingo_mine
+
+python -m simlingo_training.train
+```

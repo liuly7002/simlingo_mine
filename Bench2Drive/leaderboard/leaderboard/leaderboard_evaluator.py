@@ -42,6 +42,9 @@ import time
 import random
 from datetime import datetime
 
+# Local MineVLA routes may have an empty <scenarios /> element.
+MINEVLA_EMPTY_SCENARIOS_SUPPORTED = True
+
 sensors_to_icons = {
     'sensor.camera.rgb':        'carla_camera',
     'sensor.lidar.ray_cast':    'carla_lidar',
@@ -323,7 +326,9 @@ class LeaderboardEvaluator(object):
 
         # Prepare the statistics of the route
         route_name = f"{config.name}_rep{config.repetition_index}"
-        scenario_name = config.scenario_configs[0].name
+        # Only a label for statistics and output directory names.
+        # Do not create a dummy scenario for ordinary mining routes.
+        scenario_name = config.scenario_configs[0].name if config.scenario_configs else "NoScenario"
         town_name = str(config.town)
         weather_id = get_weather_id(config.weather[0][1])
         currentDateAndTime = datetime.now()
@@ -503,10 +508,8 @@ class LeaderboardEvaluator(object):
             self.statistics_manager.compute_global_statistics()
             self.statistics_manager.validate_and_write_statistics(self.sensors_initialized, crashed)
         
-        if crashed:
-            cmd2 = "ps -ef | grep '-graphicsadapter="+ str(args.gpu_rank) + "' | grep -v grep | awk '{print $2}' | xargs -r kill -9"
-            server = subprocess.Popen(cmd2, shell=True, preexec_fn=os.setsid)
-            atexit.register(os.killpg, server.pid, signal.SIGKILL)
+        # On crash, the existing atexit handler cleans up this evaluator's
+        # own CARLA process group. Do not kill unrelated processes by GPU name.
 
         return crashed
 

@@ -181,6 +181,11 @@ class BackgroundBehavior(AtomicBehavior):
         self._rng = CarlaDataProvider.get_random_seed()
 
         self._attribute_filter = {'base_type': 'car', 'special_type': '', 'has_lights': True, }
+        self._custom_vehicle_blueprints = [
+            'vehicle.cam.cam',
+            'vehicle.cat.cat',
+            'vehicle.190.190'
+        ]
 
         # Global variables
         self._ego_actor = ego_actor
@@ -1113,6 +1118,10 @@ class BackgroundBehavior(AtomicBehavior):
                 actor.set_target_velocity(speed * forward_vec)
 
                 source.actors.append(actor)
+
+
+
+    
 
     ################################
     ## Behavior related functions ##
@@ -2103,6 +2112,24 @@ class BackgroundBehavior(AtomicBehavior):
                     self._actors_speed_perc[actor] = 100
                     junction.actor_dict[actor]['state'] = JUNCTION_EXIT
 
+
+    def _get_random_custom_vehicle_bp(self):
+        """Return one custom vehicle blueprint"""
+        bp_lib = self._world.get_blueprint_library()
+        bp_id = self._rng.choice(self._custom_vehicle_blueprints)
+        bp = bp_lib.find(bp_id)
+
+        if bp.has_attribute('role_name'):
+            bp.set_attribute('role_name', 'background')
+
+        if bp.has_attribute('color'):
+            colors = bp.get_attribute('color').recommended_values
+            if colors:
+                color = self._rng.choice(colors)
+                bp.set_attribute('color', color)
+
+        return bp
+
     #############################
     ##     Actor functions     ##
     #############################
@@ -2116,6 +2143,26 @@ class BackgroundBehavior(AtomicBehavior):
         self._tm.vehicle_lane_offset(actor, self._vehicle_offset)
         self._all_actors.append(actor)
 
+    # def _spawn_actor(self, spawn_wp, ego_dist=0):
+    #     """Spawns an actor"""
+    #     ego_location = CarlaDataProvider.get_location(self._ego_actor)
+    #     if ego_location.distance(spawn_wp.transform.location) < ego_dist:
+    #         return None
+
+    #     spawn_transform = carla.Transform(
+    #         spawn_wp.transform.location + carla.Location(z=self._spawn_vertical_shift),
+    #         spawn_wp.transform.rotation
+    #     )
+
+    #     actor = CarlaDataProvider.request_new_actor(
+    #         'vehicle.*', spawn_transform, 'background', True,
+    #         attribute_filter={'base_type': 'car', 'has_lights': True}, tick=False
+    #     )
+
+    #     if not actor:
+    #         return actor
+    #     self._initialise_actor(actor)
+    #     return actor
     def _spawn_actor(self, spawn_wp, ego_dist=0):
         """Spawns an actor"""
         ego_location = CarlaDataProvider.get_location(self._ego_actor)
@@ -2127,40 +2174,97 @@ class BackgroundBehavior(AtomicBehavior):
             spawn_wp.transform.rotation
         )
 
+        bp = self._get_random_custom_vehicle_bp()
         actor = CarlaDataProvider.request_new_actor(
-            'vehicle.*', spawn_transform, 'background', True,
-            attribute_filter={'base_type': 'car', 'has_lights': True}, tick=False
+            bp.id,
+            spawn_transform,
+            rolename='background',
+            autopilot=True,
+            random_location=False,
+            tick=False
         )
 
         if not actor:
             return actor
+
         self._initialise_actor(actor)
         return actor
 
+    # def _spawn_actors(self, spawn_wps, ego_dist=0):
+    #     """Spawns several actors in batch"""
+    #     spawn_transforms = []
+    #     ego_location = CarlaDataProvider.get_location(self._ego_actor)
+    #     for wp in spawn_wps:
+    #         if ego_location.distance(wp.transform.location) < ego_dist:
+    #             continue
+    #         spawn_transforms.append(
+    #             carla.Transform(wp.transform.location + carla.Location(z=self._spawn_vertical_shift),
+    #                             wp.transform.rotation)
+    #         )
+
+    #     actors = CarlaDataProvider.request_new_batch_actors(
+    #         'vehicle.*', len(spawn_transforms), spawn_transforms, True, False, 'background',
+    #         attribute_filter=self._attribute_filter, tick=False)
+
+    #     if not actors:
+    #         return actors
+
+    #     for actor in actors:
+    #         self._initialise_actor(actor)
+
+    #     return actors
     def _spawn_actors(self, spawn_wps, ego_dist=0):
-        """Spawns several actors in batch"""
-        spawn_transforms = []
+        """Spawns several actors"""
+        actors = []
         ego_location = CarlaDataProvider.get_location(self._ego_actor)
+
         for wp in spawn_wps:
             if ego_location.distance(wp.transform.location) < ego_dist:
                 continue
-            spawn_transforms.append(
-                carla.Transform(wp.transform.location + carla.Location(z=self._spawn_vertical_shift),
-                                wp.transform.rotation)
+
+            spawn_transform = carla.Transform(
+                wp.transform.location + carla.Location(z=self._spawn_vertical_shift),
+                wp.transform.rotation
             )
 
-        actors = CarlaDataProvider.request_new_batch_actors(
-            'vehicle.*', len(spawn_transforms), spawn_transforms, True, False, 'background',
-            attribute_filter=self._attribute_filter, tick=False)
+            bp = self._get_random_custom_vehicle_bp()
+            actor = CarlaDataProvider.request_new_actor(
+                bp.id,
+                spawn_transform,
+                rolename='background',
+                autopilot=True,
+                random_location=False,
+                tick=False
+            )
 
-        if not actors:
-            return actors
+            if not actor:
+                continue
 
-        for actor in actors:
             self._initialise_actor(actor)
+            actors.append(actor)
 
         return actors
 
+    # def _spawn_source_actor(self, source, ego_dist=20):
+    #     """Given a source, spawns an actor at that source"""
+    #     ego_location = CarlaDataProvider.get_location(self._ego_actor)
+    #     source_transform = source.wp.transform
+    #     if ego_location.distance(source_transform.location) < ego_dist:
+    #         return None
+
+    #     new_transform = carla.Transform(
+    #         source_transform.location + carla.Location(z=self._spawn_vertical_shift),
+    #         source_transform.rotation
+    #     )
+    #     actor = CarlaDataProvider.request_new_actor(
+    #         'vehicle.*', new_transform, rolename='background',
+    #         autopilot=True, random_location=False, attribute_filter=self._attribute_filter, tick=False)
+
+    #     if not actor:
+    #         return actor
+
+    #     self._initialise_actor(actor)
+    #     return actor
     def _spawn_source_actor(self, source, ego_dist=20):
         """Given a source, spawns an actor at that source"""
         ego_location = CarlaDataProvider.get_location(self._ego_actor)
@@ -2172,9 +2276,16 @@ class BackgroundBehavior(AtomicBehavior):
             source_transform.location + carla.Location(z=self._spawn_vertical_shift),
             source_transform.rotation
         )
+
+        bp = self._get_random_custom_vehicle_bp()
         actor = CarlaDataProvider.request_new_actor(
-            'vehicle.*', new_transform, rolename='background',
-            autopilot=True, random_location=False, attribute_filter=self._attribute_filter, tick=False)
+            bp.id,
+            new_transform,
+            rolename='background',
+            autopilot=True,
+            random_location=False,
+            tick=False
+        )
 
         if not actor:
             return actor
