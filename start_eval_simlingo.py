@@ -21,20 +21,33 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 from threading import Event
 
+from minevla_experiments import EXPERIMENTS, selected_experiment
+
 # ========================== 修改配置 ==========================
 REPO_ROOT = Path(__file__).resolve().parent  # 将本文件放在 simlingo_mine 根目录
 CARLA_ROOT = Path('/media/kemove/新加卷/carla/CARLA_0.9.15-dirty')
-CHECKPOINT = Path('/media/kemove/8T/ll/2/outputs/2026_12_28_18_15_07_minevla_seed_9876/checkpoints/epoch-08.ckpt')
+# Fill each new ablation's best validation-loss checkpoint ONCE after training.
+# The full-model entry is the existing trained baseline. Update it if retraining.
+CHECKPOINTS = {
+    'minevla': Path('/media/kemove/8T/ll/2/outputs/2026_12_28_18_15_07_minevla_seed_9876/checkpoints/epoch-08.ckpt'),
+    'minevla_no_bev': None,
+    'minevla_no_scene': None,
+}
+# Derived by configure_experiment(); do not edit these.
+EXPERIMENT = None
+CHECKPOINT = None
+RUN_NAME = None
+EXPECTED_SCENE = None
+EXPECTED_BEV = None
 AGENT = REPO_ROOT / 'team_code/agent_minevla.py'
 # 矿区验证路线目录（用户确认包含 22 个 XML 文件）。
 ROUTE_DIR = Path('/media/kemove/8T/ll/2/datasets/routes/mine_val')
-ROUTE_XML = ROUTE_DIR / '0325_3_jianbian.xml'  # 单路线测试；全量评估设为 None
-MAX_ROUTES = 1   # 首次测试一条路线；None = 全部路线（按 XML 中 route id 计数）
+ROUTE_XML = None  # 全量评估
+MAX_ROUTES = None  # 全部路线
 SEEDS = (1,)     # Traffic Manager seed；重复实验可设 (1, 2, 3)
 OUTPUT_ROOT = Path('/media/kemove/8T/ll/2/outputs/minevla_closed_loop')
-RUN_NAME = 'minevla_epoch08_mining_env'  # 与之前错误的轿车环境结果隔离
-# (CUDA 物理 GPU 索引, CARLA graphicsadapter 索引)。默认单卡串行验证。
-GPU_SLOTS = ((0, 0),)
+# (CUDA 物理 GPU 索引, CARLA graphicsadapter 索引)。使用 GPU 0、1、2。
+GPU_SLOTS = ((0, 0), (1, 1), (2, 2))
 # 确认 CUDA 和 Vulkan 编号对应、单卡显存足够后，可设 ((0,0),(1,1),(2,2),(3,3))。
 MAX_ATTEMPTS = 2  # 总尝试次数（只重试程序/仿真故障，不重试正常驾驶失败）
 SKIP_COMPLETED = True
@@ -130,7 +143,36 @@ def discover_routes():
     return [dict(j, seed=int(seed)) for seed in SEEDS for j in jobs]
 
 
+def configure_experiment():
+    global EXPERIMENT, CHECKPOINT, RUN_NAME, EXPECTED_SCENE, EXPECTED_BEV
+    EXPERIMENT = selected_experiment()
+    EXPECTED_SCENE, EXPECTED_BEV, RUN_NAME = EXPERIMENTS[EXPERIMENT]
+    value = CHECKPOINTS.get(EXPERIMENT)
+    if value is None:
+        raise ValueError('请先完成 {} 训练，在本脚本 CHECKPOINTS 填写该实验最佳 .ckpt 路径'.format(EXPERIMENT))
+    CHECKPOINT = Path(value).expanduser().resolve()
+    if CHECKPOINT.suffix != '.ckpt':
+        raise ValueError('CHECKPOINTS[{}] must point to a .ckpt'.format(EXPERIMENT))
+    print('[EXPERIMENT] {} scene={} bev={}'.format(EXPERIMENT, EXPECTED_SCENE, EXPECTED_BEV), flush=True)
+
+
+def validate_checkpoint_config(cfg):
+    from omegaconf import OmegaConf
+    training_cfg = OmegaConf.load(str(cfg))
+    if (training_cfg.model._target_ != 'simlingo_training.models.minevla.MineVLAModel'
+            or training_cfg.model.mine_bev_enabled is not EXPECTED_BEV
+            or training_cfg.data_module.base_dataset.mine_bev_enabled is not EXPECTED_BEV
+            or training_cfg.model.scene_encoder_enabled is not EXPECTED_SCENE):
+        raise ValueError('Checkpoint config does not match {} (scene={}, bev={}): {}'.format(
+            EXPERIMENT, EXPECTED_SCENE, EXPECTED_BEV, cfg))
+    metadata_checkpoint = Path(str(training_cfg.model.scene_encoder_checkpoint)).expanduser().resolve()
+    if not metadata_checkpoint.is_file():
+        raise FileNotFoundError('Missing original ego-state normalization metadata: {}'.format(metadata_checkpoint))
+    return metadata_checkpoint
+
+
 def preflight():
+    configure_experiment()
     evaluator = REPO_ROOT / 'Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py'
     cfg = CHECKPOINT.parent.parent / '.hydra/config.yaml'
     for path in (CARLA_ROOT / 'CarlaUE4.sh', evaluator, AGENT,
@@ -141,11 +183,13 @@ def preflight():
                  REPO_ROOT / 'leaderboard/data/weather.xml'):
         if not path.is_file():
             raise FileNotFoundError(str(path))
+    # Validate the actual saved architecture before CARLA starts. Runtime also loads strict=True.
+    validate_checkpoint_config(cfg)
     # Require the matching evaluator revision, otherwise empty scenarios fail after CARLA startup.
     evaluator_text = evaluator.read_text(encoding='utf-8')
     if ('MINEVLA_EMPTY_SCENARIOS_SUPPORTED = True' not in evaluator_text or
             'MINEVLA_MINING_ENVIRONMENT_SUPPORTED = True' not in evaluator_text):
-        raise RuntimeError('请同时替换本次 ZIP 中的 Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py')
+        raise RuntimeError('请恢复原 MineVLA 矿区评估器（Git 4a8771f），该消融包不修改评估器')
     # The ZIP intentionally reuses the user's existing mining collection source.
     # Require the precise audited Git blobs (does not require git executable).
     for rel, expected in COLLECTION_SOURCES.items():
@@ -247,7 +291,7 @@ validate_collection_imports()
 if module.RouteScenario is not MiningRouteScenario:
     raise ImportError('Evaluator did not activate mining RouteScenario')
 print('[IMPORT OK] mining environment: ego={} background={}'.format(EGO_BLUEPRINT,BACKGROUND_BLUEPRINTS), flush=True)
-print('[IMPORT OK] mining camera={} lidar={}'.format(loaded.CAMERA_POS,loaded.LIDAR_POS),flush=True)
+print('[IMPORT OK] mining camera={} lidar={} (modalities determined by selected checkpoint)'.format(loaded.CAMERA_POS,loaded.LIDAR_POS),flush=True)
 """
     print('Checking Agent and package imports before launching CARLA...', flush=True)
     try:
@@ -362,7 +406,13 @@ def run_process(cmd, env, attempt):
 
 def job_identity(job, cfg):
     stat = CHECKPOINT.stat()
-    return dict(xml=job['xml'],xml_sha256=job['xml_sha256'],route_id=job['route_id'],seed=job['seed'],
+    from omegaconf import OmegaConf
+    training_cfg = OmegaConf.load(str(cfg))
+    metadata_checkpoint = Path(str(training_cfg.model.scene_encoder_checkpoint)).expanduser().resolve()
+    return dict(ego_state_metadata_checkpoint=str(metadata_checkpoint),
+                ego_state_metadata_checkpoint_sha256=file_digest(metadata_checkpoint),xml=job['xml'],xml_sha256=job['xml_sha256'],route_id=job['route_id'],seed=job['seed'],
+                experiment=EXPERIMENT,mine_bev_enabled=EXPECTED_BEV,scene_encoder_enabled=EXPECTED_SCENE,model_sha256=file_digest(REPO_ROOT/'simlingo_training/models/minevla.py'),
+                dataset_sha256=file_digest(REPO_ROOT/'simlingo_training/dataloader/dataset_mine.py'),
                 checkpoint=str(CHECKPOINT.resolve()),checkpoint_size=stat.st_size,checkpoint_mtime_ns=stat.st_mtime_ns,
                 config_sha256=file_digest(cfg),agent_sha256=file_digest(AGENT),
                 inference_sha256=file_digest(REPO_ROOT/'team_code/minevla_inference.py'),

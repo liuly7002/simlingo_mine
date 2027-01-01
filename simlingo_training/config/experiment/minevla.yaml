@@ -65,7 +65,7 @@ data_module:
     use_safety_flag: false
     route_as: target_point_command
 
-gpus: 4
+gpus: 3 # CUDA_VISIBLE_DEVICES=0,1,2
 seed: 9876
 name: minevla_seed_9876
 max_epochs: 15
@@ -78,7 +78,7 @@ checkpoint: null # full VLA initialization, NOT best_encoder.pt
 # CSV metrics and model checkpoints work without WANDB/network.
 enable_wandb: false
 wandb_project: minevla
-mine_accumulate_grad_batches: 2 # effective batch = 2 x 4 x 2 = 16
+mine_accumulate_grad_batches: 2 # effective batch = 2 x 3 x 2 = 12
 mine_limit_train_batches: 1.0
 mine_limit_val_batches: 1.0
 

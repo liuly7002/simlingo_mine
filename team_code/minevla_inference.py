@@ -177,9 +177,11 @@ class InferenceRuntime:
                    target_points=torch.from_numpy(targets[None]),
                    prompt_ids=ids[None],prompt_lengths=torch.tensor([len(ids)],dtype=torch.long))
         if self.model.bev_enabled:
-            if bev.shape!=(3,200,200) or bev.dtype!=np.float32 or not np.isfinite(bev).all():
+            if bev is None or bev.shape!=(3,200,200) or bev.dtype!=np.float32 or not np.isfinite(bev).all():
                 raise ValueError('Invalid online BEV')
             batch['lidar_bev']=torch.from_numpy(bev[None])
+        elif bev is not None:
+            raise ValueError('No-BEV checkpoint must not receive a LiDAR BEV array')
         batch={k:v.to(self.device) for k,v in batch.items()}
         return batch,prompt,state,jpeg,(time.perf_counter()-t)*1000.
 
@@ -275,7 +277,8 @@ class RunRecorder:
         for name,option in folders.items():
             if options.get(option,False): (self.root/name).mkdir()
         write_json(self.root/'inference_config.json',meta)
-        write_json(self.root/'bev_config.json',BEV_CONFIG)
+        if meta.get('mine_bev_enabled',True):
+            write_json(self.root/'bev_config.json',BEV_CONFIG)
         self.files=[]
         self.times=self._csv('inference_times.csv',self.TIME_FIELDS) if options['SAVE_INFERENCE_TIME'] else None
         self.traj=self._csv('trajectory.csv',self.TRAJ_FIELDS) if options['SAVE_ACTUAL_TRAJECTORY'] else None

@@ -1,0 +1,89 @@
+# @package _global_
+defaults:
+  - /data_module: carla_no_buckets
+  - /model/vision_model: vlm
+  - /data_module/base_dataset: dataset
+
+model:
+  _target_: simlingo_training.models.minevla.MineVLAModel
+  # Main local paths: edit these and data_module.base_dataset.data_path if needed.
+  scene_encoder_checkpoint: /media/kemove/8T/ll/2/outputs/scene_encoder/best_encoder.pt
+  scene_encoder_enabled: true
+  mine_bev_enabled: false # No LiDAR BEV encoder or tokens
+  mine_bev_grid: 5 # 25 spatial BEV tokens
+  mine_language_loss_weight: 1.0
+  mine_gradient_checkpointing: true
+  lr: 3e-5
+  weight_decay: 0.1
+  predict_route_as_wps: true
+  speed_wps_mode: 2d
+  language_model:
+    variant: /media/kemove/8T/ll/2/InternVL2-1B
+    lora: true
+    lora_alpha: 64
+    lora_r: 32
+    lora_dropout: 0.1
+  vision_model:
+    variant: ${model.language_model.variant}
+    embed_dim: 896
+    freeze: true # Freeze both ViT and its mlp1 projection, not just ViT.
+
+data_module:
+  _target_: simlingo_training.dataloader.dataset_mine.MineDataModule
+  batch_size: 2 # per GPU; conservative initial setting for 24GB RTX A5000
+  num_workers: 4
+  use_global_img: false
+  driving_dataset: null # MineDataModule builds MineDataset directly
+  dreamer_dataset: null
+  qa_dataset: null
+  insteval_dataset: null
+  train_partitions: null
+  train_partitions_dreamer: null
+  base_dataset:
+    data_path: /media/kemove/8T/ll/2/datasets
+    scene_encoder_checkpoint: ${model.scene_encoder_checkpoint}
+    mine_bev_enabled: ${model.mine_bev_enabled}
+    mine_use_review_labels: false # review frames still receive action supervision
+    mine_require_all_language_labels: false # report missing labels; preserve action samples
+    mine_max_language_tokens: 384 # fail instead of silently truncating labels
+    mine_sample_limit: 0
+    pred_len: 11
+    hist_len: 1
+    skip_first_n_frames: 10
+    num_route_points: 20
+    use_1d_wps: false
+    cut_bottom_quarter: true
+    img_augmentation: true # train only, strictly photometric/noise operations
+    img_augmentation_prob: 0.5
+    img_shift_augmentation: false
+    img_shift_augmentation_prob: 0.0
+    use_commentary: false
+    use_qa: false
+    qa_augmentation: false
+    commentary_augmentation: false
+    use_lmdrive_commands: false
+    use_safety_flag: false
+    route_as: target_point_command
+
+gpus: 3 # CUDA_VISIBLE_DEVICES=0,1,2
+seed: 9876
+name: minevla_no_bev_seed_9876
+max_epochs: 15
+val_every_n_epochs: 1
+precision: bf16-mixed
+strategy: ddp
+resume: false
+resume_path: null
+checkpoint: null # full VLA initialization, NOT best_encoder.pt
+# CSV metrics and model checkpoints work without WANDB/network.
+enable_wandb: false
+wandb_project: minevla
+mine_accumulate_grad_batches: 2 # effective batch = 2 x 3 x 2 = 12
+mine_limit_train_batches: 1.0
+mine_limit_val_batches: 1.0
+
+hydra:
+  run:
+    dir: /media/kemove/8T/ll/2/outputs/${wandb_name}_${name}
+  job:
+    chdir: true

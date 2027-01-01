@@ -185,10 +185,12 @@ class MineDataset(BaseDataset):
         # Exact crop from original BaseDataset and scene pretraining.
         h = image.shape[0]
         image = np.ascontiguousarray(image[:int(h-(h*4.8)//16)].transpose(2,0,1))
-        bev = load_bev(bev_path,bev_sha) if bev_sha is not None else np.empty((0,200,200),np.float32)
-        return dict(image=image, bev=bev, ego_state=state, target_points=target,
-                    speed_waypoints=waypoints, path=path, prompt=prompt_text(current),
-                    answer=answer, complex=complex_flag, measurement_path=ms[0])
+        sample = dict(image=image, ego_state=state, target_points=target,
+                      speed_waypoints=waypoints, path=path, prompt=prompt_text(current),
+                      answer=answer, complex=complex_flag, measurement_path=ms[0])
+        if bev_sha is not None:
+            sample['bev'] = load_bev(bev_path,bev_sha)
+        return sample
 
 
 class MineDataModule(LightningDataModule):
@@ -285,7 +287,7 @@ class MineDataModule(LightningDataModule):
                     raise ValueError('Reserved placeholder in language target')
                 answers.append(torch.tensor(aid,dtype=torch.long))
         stack = lambda k: torch.from_numpy(np.stack([s[k] for s in samples]))
-        return dict(camera_images=images, lidar_bev=stack('bev'), ego_state=stack('ego_state'),
+        batch = dict(camera_images=images, ego_state=stack('ego_state'),
                     target_points=stack('target_points'), path=stack('path'), speed_waypoints=stack('speed_waypoints'),
                     prompt_ids=pad_sequence(prompts,batch_first=True,padding_value=self.pad_id),
                     prompt_lengths=torch.tensor([len(x) for x in prompts]),
@@ -293,3 +295,6 @@ class MineDataModule(LightningDataModule):
                     answer_lengths=torch.tensor([len(x) for x in answers]),
                     complex=torch.tensor([s['complex'] for s in samples],dtype=torch.bool),
                     measurement_path=[s['measurement_path'] for s in samples])
+        if bool(self.base_dataset['mine_bev_enabled']):
+            batch['lidar_bev'] = stack('bev')
+        return batch

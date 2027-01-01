@@ -221,6 +221,9 @@ class MineVLAAgent(LingoAgent):
         torch.set_float32_matmul_precision('high')
         self.runtime=InferenceRuntime(checkpoint,TRAIN_CONFIG_PATH,DEVICE,profile=SAVE_INFERENCE_TIME)
         self.model=self.runtime.model
+        self.bev_enabled=bool(self.model.bev_enabled)
+        print('[MineVLA] mine_bev_enabled={} lidar_sensor_enabled={}'.format(
+            self.bev_enabled,self.bev_enabled),flush=True)
         save_root=Path(os.environ.get('SAVE_PATH') or OUTPUT_ROOT).expanduser().resolve()
         run_root=save_root/route_name
         if run_root.exists():
@@ -229,6 +232,10 @@ class MineVLAAgent(LingoAgent):
         options={k:bool(globals()[k]) for k in ('SAVE_RGB','SAVE_TOPDOWN_RGB','SAVE_BEV_NPZ','SAVE_BEV_PNG',
             'SAVE_PREDICTIONS','SAVE_LANGUAGE','SAVE_MEASUREMENTS','SAVE_BOUNDING_BOXES',
             'SAVE_RAW_LIDAR','SAVE_INFERENCE_TIME','SAVE_ACTUAL_TRAJECTORY','SAVE_VISUALIZATION')}
+        # No-BEV: no LiDAR sensor, point cloud, rasterization, or LiDAR outputs.
+        if not self.bev_enabled:
+            for key in ('SAVE_BEV_NPZ','SAVE_BEV_PNG','SAVE_RAW_LIDAR'):
+                options[key]=False
         meta=dict(checkpoint=str(self.runtime.checkpoint_path),training_config=str(self.runtime.config_path),
             checkpoint_epoch=self.runtime.epoch,checkpoint_global_step=self.runtime.global_step,
             route_name=route_name,route_xml=os.environ.get('ROUTES'),sim_fps=SIM_FPS,
@@ -237,13 +244,17 @@ class MineVLAAgent(LingoAgent):
             language_max_new_tokens=self.model.max_language_tokens,language_controls_action=False,
             scene_encoder_enabled=self.model.scene_enabled,mine_bev_enabled=self.model.bev_enabled,
             visual_tokens=512,scene_state_source='CARLA ego transform + speedometer + navigation; local simulated localization',
-            actor_annotations_model_input=False,bev_config=BEV_CONFIG,
+            actor_annotations_model_input=False,
+            lidar_sensor_enabled=self.bev_enabled,
+            bev_config=BEV_CONFIG if self.bev_enabled else None,
             ego_blueprint=hero.type_id,background_blueprints=list(BACKGROUND_BLUEPRINTS),
             mining_collection_revision=COLLECTION_REVISION,
             traffic_manager_seed=os.environ.get('MINEVLA_TRAFFIC_SEED'),
             minimum_speed_checkpoints=MIN_SPEED_CHECKPOINTS,blocked_timeout_s=BLOCKED_TIMEOUT_S,
-            lidar_pose_xyz_m=LIDAR_POS,lidar_rotation_deg=LIDAR_ROT,
-            lidar_rotation_hz=LIDAR_ROTATION_HZ,lidar_points_per_second=LIDAR_POINTS_PER_SECOND,
+            lidar_pose_xyz_m=LIDAR_POS if self.bev_enabled else None,
+            lidar_rotation_deg=LIDAR_ROT if self.bev_enabled else None,
+            lidar_rotation_hz=LIDAR_ROTATION_HZ if self.bev_enabled else None,
+            lidar_points_per_second=LIDAR_POINTS_PER_SECOND if self.bev_enabled else None,
             camera_pose_xyz_m=self.config.camera_pos_0,camera_rotation_deg=self.config.camera_rot_0,
             camera_size_wh=[self.config.camera_width_0,self.config.camera_height_0],camera_fov_deg=self.config.camera_fov_0,
             topdown_camera_enabled=SAVE_TOPDOWN_RGB,
@@ -265,10 +276,11 @@ class MineVLAAgent(LingoAgent):
         # GNSS and speedometer remain unchanged. AgentWrapper sets raycast attributes (85 m,
         # 64 channels, 10 Hz, 600k points/s) in the repository's local evaluator.
         sensors=super().sensors()
-        sensors.append(dict(type='sensor.lidar.ray_cast',id='lidar',
-            x=LIDAR_POS[0],y=LIDAR_POS[1],z=LIDAR_POS[2],roll=LIDAR_ROT[0],
-            pitch=LIDAR_ROT[1],yaw=LIDAR_ROT[2],rotation_frequency=LIDAR_ROTATION_HZ,
-            points_per_second=LIDAR_POINTS_PER_SECOND))
+        if self.bev_enabled:
+            sensors.append(dict(type='sensor.lidar.ray_cast',id='lidar',
+                x=LIDAR_POS[0],y=LIDAR_POS[1],z=LIDAR_POS[2],roll=LIDAR_ROT[0],
+                pitch=LIDAR_ROT[1],yaw=LIDAR_ROT[2],rotation_frequency=LIDAR_ROTATION_HZ,
+                points_per_second=LIDAR_POINTS_PER_SECOND))
         if SAVE_TOPDOWN_RGB:
             sensors.append(dict(type='sensor.camera.rgb',id=TOPDOWN_SENSOR_ID,
                 x=TOPDOWN_POS[0],y=TOPDOWN_POS[1],z=TOPDOWN_POS[2],
@@ -364,15 +376,27 @@ class MineVLAAgent(LingoAgent):
         # writing nonstandard JSON NaN; model uses the original preprocess_compass.
         measurement['imu_raw']=[float(x) if np.isfinite(x) else None for x in measurement['imu_raw']]
         t_bev=time.perf_counter()
-        cloud=self._point_cloud(input_data,matrix,angles['yaw'],frame)
+        cloud=None
+        if self.bev_enabled:
+            cloud=self._point_cloud(input_data,matrix,angles['yaw'],frame)
+            observation_ready=cloud is not None
+        else:
+            # Match the full model's initial one-frame delay and frame-gap rule,
+            # using only front RGB frame IDs (no LiDAR dependency). The original
+            # initial brake period and PID update schedule remain unchanged.
+            observation_ready=self.last_frame is not None and self.last_frame==frame-1
+            self.last_frame=frame
         common=dict(frame_id=frame,step=self.step,sim_time_s=now)
         prediction=language=timings=jpeg=bev=None
         control=carla.VehicleControl(steer=0.,throttle=0.,brake=1.)
         desired_speed=None; force=False
         save_sensor=False
-        if cloud is not None:
-            bev=rasterize(cloud)
-            bev_ms=(time.perf_counter()-t_bev)*1000.
+        if observation_ready:
+            if self.bev_enabled:
+                bev=rasterize(cloud)
+                bev_ms=(time.perf_counter()-t_bev)*1000.
+            else:
+                bev_ms=None  # absent modality, not a zero-valued dummy input
             batch,prompt,state,jpeg,prep_ms=self.runtime.prepare_batch(input_data['rgb_0'][1],bev,measurement)
             measurement['ego_state_normalized']=state.tolist()
             want_language=bool(GENERATE_LANGUAGE and self.step%self.language_interval==0)
@@ -401,8 +425,8 @@ class MineVLAAgent(LingoAgent):
             save_sensor=self.step%self.sensor_interval==0
             timings['sensor_saved']=save_sensor
         else:
-            # No fake 360-degree scan on the initial tick or after a frame gap.
-            # Still log pose/control and wait for a consecutive second half-sweep.
+            # Wait for consecutive observations at startup or after a frame gap.
+            # Log pose/control even when no inference is performed.
             measurement['ego_state_normalized']=None
         # Original configuration calls for a startup brake interval; send and log
         # the SAME control to CARLA and the UKF (old agent returned a different one).
@@ -413,7 +437,8 @@ class MineVLAAgent(LingoAgent):
         control_record=dict(steer=float(control.steer),throttle=float(control.throttle),brake=float(control.brake),
             desired_speed_mps=desired_speed,controller_speed_mps=round(measurement['speed'],1),
             force_move=bool(force and not warmup),warmup_brake=warmup,
-            full_lidar_available=cloud is not None,stuck_detector=int(self.stuck_detector))
+            full_lidar_available=cloud is not None,observation_ready=observation_ready,
+            stuck_detector=int(self.stuck_detector))
         boxes=dict(source='CARLA actor ground truth; offline only',objects=[])
         if save_sensor and SAVE_BOUNDING_BOXES:
             try: boxes=boxes_for_logging(hero,matrix,BOX_RADIUS_M)

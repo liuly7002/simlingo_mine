@@ -1,4 +1,5 @@
 defaults:
   - train_base
   - model/language_model: llm
-  - experiment: minevla # legacy experiments (debug/simlingo_seed1) remain available
+  # Select exactly one: minevla | minevla_no_bev | minevla_no_scene
+  - experiment: minevla
